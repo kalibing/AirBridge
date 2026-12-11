@@ -91,6 +91,9 @@ impl Renderer for Playback {
         let mut context = ff::codec::Context::new_with_codec(codec);
         unsafe {
             (*context.as_mut_ptr()).max_pixels = 32 * 1024 * 1024;
+            // Output each picture as soon as it is decoded instead of holding
+            // frames for reordering: mirroring streams carry no B-frames.
+            (*context.as_mut_ptr()).flags |= ff::ffi::AV_CODEC_FLAG_LOW_DELAY as i32;
         }
         context.set_threading(ff::codec::threading::Config {
             kind: ff::codec::threading::Type::Slice,

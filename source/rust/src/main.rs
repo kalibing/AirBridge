@@ -116,8 +116,42 @@ fn service_config(
     }));
     Ok(config)
 }
+/// Native long side in pixels of an Apple device model identifier, when known.
+fn native_side(model: &str) -> Option<u32> {
+    let side = match model {
+        // iPad Pro 13-inch (M4)
+        "iPad16,5" | "iPad16,6" => 2752,
+        // iPad Pro 11-inch (M4)
+        "iPad16,3" | "iPad16,4" => 2420,
+        // iPad Pro 12.9-inch, all generations; iPad Air 13-inch (M2)
+        "iPad6,7" | "iPad6,8" | "iPad7,1" | "iPad7,2" | "iPad8,5" | "iPad8,6" | "iPad8,7"
+        | "iPad8,8" | "iPad8,11" | "iPad8,12" | "iPad13,8" | "iPad13,9" | "iPad13,10"
+        | "iPad13,11" | "iPad14,5" | "iPad14,6" | "iPad14,10" | "iPad14,11" => 2732,
+        // iPad Pro 11-inch (1st-4th generation)
+        "iPad8,1" | "iPad8,2" | "iPad8,3" | "iPad8,4" | "iPad8,9" | "iPad8,10" | "iPad13,4"
+        | "iPad13,5" | "iPad13,6" | "iPad13,7" | "iPad14,3" | "iPad14,4" => 2388,
+        // iPad Air (4th/5th, 11-inch M2) and iPad (10th generation)
+        "iPad13,1" | "iPad13,2" | "iPad13,16" | "iPad13,17" | "iPad14,8" | "iPad14,9"
+        | "iPad13,18" | "iPad13,19" => 2360,
+        // iPad mini (6th generation)
+        "iPad14,1" | "iPad14,2" => 2266,
+        m if m.starts_with("iPad") => 2160,
+        m if m.starts_with("iPhone") => 2796,
+        _ => return None,
+    };
+    Some(side)
+}
 fn receiver(root: PathBuf) -> Result<i32, Box<dyn std::error::Error>> {
     ffmpeg_next::init()?;
+    // Adapt automatic resolution to the connecting device: the display size is
+    // advertised before a device identifies itself, so remember its native size
+    // and advertise that from the next connection on.
+    let _ = rust_airplay::server::SETUP_HOOK.set(Box::new(|client| {
+        log::info!("client connected model={} name={}", client.model, client.name);
+        if let Some(side) = native_side(&client.model) {
+            ui::remember_device_side(side);
+        }
+    }));
     let mut settings = settings::Settings::load(settings_path()?)?;
     i18n::initialize(&mut settings);
     let data = std::env::var_os("LOCALAPPDATA")

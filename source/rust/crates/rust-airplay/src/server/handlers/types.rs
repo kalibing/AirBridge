@@ -303,6 +303,12 @@ pub struct ClientRequest {
     pub name: String,
 }
 
+/// Called with every admitted SETUP request, so an application can learn which
+/// device connected (for example its model) without changing the session.
+pub type SetupHook = Box<dyn Fn(&ClientRequest) + Send + Sync>;
+/// The process-wide [`SetupHook`], installed once by the application.
+pub static SETUP_HOOK: std::sync::OnceLock<SetupHook> = std::sync::OnceLock::new();
+
 /// Which clients may start a session.
 ///
 /// This is the protocol's `-restrict`, `-allow` and `-block` together. A blocked device is

@@ -89,7 +89,10 @@ impl Settings {
         // keeps the stream from exceeding what can actually be shown (a 2732x2048
         // iPad was asked for up to 4096 pixels, wasting decode and scaling time).
         if self.auto_resolution() {
-            let side = auto_side();
+            // Prefer the native size of the last device that connected (learned
+            // from its model at SETUP); otherwise fit this PC's display.
+            let side = self.number("mirror_device_side", 0, 1280, 4096);
+            let side = if side == 0 { auto_side() } else { side };
             (side, side)
         } else {
             self.manual_resolution()

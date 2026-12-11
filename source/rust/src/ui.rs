@@ -46,13 +46,34 @@ const LANGUAGE_CHANGED: u32 = WM_APP + 4;
 static RECEIVER_WINDOW: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
     std::sync::atomic::AtomicPtr::new(ptr::null_mut());
 
-// Invalidate on frame arrival, rather than limiting presentation to a 16 ms timer.
+const VIDEO_FRAME: u32 = WM_APP + 5;
+static FRAME_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// Present on frame arrival. WM_PAINT is only generated once the queue is otherwise
+// empty, so a steady stream of input and timer messages could hold pictures back
+// while the device was busy (e.g. while writing) and show them only once it
+// stopped. A posted message is handled in order and paints immediately; the flag
+// keeps at most one in flight.
 pub fn notify_video_frame() {
     let hwnd = RECEIVER_WINDOW.load(std::sync::atomic::Ordering::Acquire);
-    if !hwnd.is_null() {
+    if !hwnd.is_null() && !FRAME_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         unsafe {
-            InvalidateRect(hwnd, ptr::null(), 0);
+            PostMessageW(hwnd, VIDEO_FRAME, 0, 0);
         }
+    }
+}
+/// Store the native size of the device that just connected for automatic resolution.
+pub fn remember_device_side(side: u32) {
+    let Some(config) = CONFIG.get() else {
+        return;
+    };
+    let mut settings = lock(config);
+    if settings.number("mirror_device_side", 0, 1280, 4096) == side {
+        return;
+    }
+    settings.set("mirror_device_side", side);
+    match settings.save() {
+        Ok(()) => log::info!("automatic resolution will use {side}x{side} from the next connection"),
+        Err(error) => log::warn!("cannot save device resolution: {error}"),
     }
 }
 const TRAY: u32 = WM_APP + 3;
@@ -489,6 +510,14 @@ unsafe extern "system" fn receiver_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                         }
                     }
                 }
+            }
+            0
+        }
+        VIDEO_FRAME => {
+            FRAME_PENDING.store(false, std::sync::atomic::Ordering::Release);
+            unsafe {
+                InvalidateRect(hwnd, ptr::null(), 0);
+                UpdateWindow(hwnd);
             }
             0
         }

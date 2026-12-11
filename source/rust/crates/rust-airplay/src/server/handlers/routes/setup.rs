@@ -107,6 +107,9 @@ impl RouteHandlers {
             );
             return RouteReply::new(403, "Forbidden");
         }
+        if let Some(hook) = SETUP_HOOK.get() {
+            hook(&client);
+        }
 
         //: both keys are read as fixed-size buffers
         // there, without looking at the length the client sent.
