@@ -32,7 +32,6 @@ const SMOOTH_SCALING: usize = 112;
 const UNFILTERED_SCALING: usize = 113;
 const VIEW_MENU: usize = 114;
 const MORE_MENU: usize = 115;
-static CONTROL_FONT: OnceLock<usize> = OnceLock::new();
 const THEME_SYSTEM: usize = 213;
 const THEME_DARK: usize = 215;
 const CLOSE_SETTINGS: usize = 216;
@@ -960,7 +959,7 @@ unsafe fn control(
             SendMessageW(
                 hwnd,
                 WM_SETFONT,
-                *CONTROL_FONT.get_or_init(|| style::font(15, false) as usize),
+                style::font(15, false) as usize,
                 1,
             );
         }
@@ -1094,6 +1093,15 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             drop(config);
             i18n::set(index);
             unsafe {
+                // Text fields keep the font they were created with; refresh it for the new face.
+                for id in PROFILE..=PROFILE + 3 {
+                    SendMessageW(
+                        GetDlgItem(hwnd, id as i32),
+                        WM_SETFONT,
+                        style::font(15, false) as usize,
+                        1,
+                    );
+                }
                 let main = GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) as HWND;
                 for (id, key) in [(VIEW_MENU, "view"), (SETTINGS, "settings")] {
                     SetWindowTextW(GetDlgItem(main, id as i32), wide(tr(key)).as_ptr());

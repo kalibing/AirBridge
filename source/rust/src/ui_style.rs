@@ -135,6 +135,8 @@ pub fn fonts() {
         for data in [
             include_bytes!("../../../assets/fonts/Inter-Regular.ttf").as_slice(),
             include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf").as_slice(),
+            include_bytes!("../../../assets/fonts/AirBridgeHanSans-Regular.otf").as_slice(),
+            include_bytes!("../../../assets/fonts/AirBridgeHanSans-Bold.otf").as_slice(),
         ] {
             let mut count = 0;
             AddFontMemResourceEx(
@@ -149,13 +151,26 @@ pub fn fonts() {
 // Fonts are cached for the process lifetime: creating a font per text call
 // forces GDI to rebuild glyph caches and font-link fallbacks on every repaint.
 pub fn font(size: i32, bold: bool) -> HFONT {
-    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<(i32, bool), usize>>> =
-        OnceLock::new();
+    static CACHE: OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(i32, bool, &'static str), usize>>,
+    > = OnceLock::new();
+    let face = face();
     let cache = CACHE.get_or_init(Default::default);
     let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
-    *cache.entry((size, bold)).or_insert_with(|| create_font(size, bold) as usize) as HFONT
+    *cache
+        .entry((size, bold, face))
+        .or_insert_with(|| create_font(size, bold, face) as usize) as HFONT
 }
-fn create_font(size: i32, bold: bool) -> HFONT {
+// Chinese uses an embedded Source Han Sans SC subset (renamed under the OFL
+// reserved-name rule, see scripts/subset-cjk-font.py); other languages use Inter.
+fn face() -> &'static str {
+    if crate::i18n::LANGUAGES[crate::i18n::index()].0 == "zh" {
+        "AirBridge Han Sans"
+    } else {
+        "Inter"
+    }
+}
+fn create_font(size: i32, bold: bool, face: &str) -> HFONT {
     fonts();
     unsafe {
         CreateFontW(
@@ -172,7 +187,7 @@ fn create_font(size: i32, bold: bool) -> HFONT {
             CLIP_DEFAULT_PRECIS as u32,
             CLEARTYPE_QUALITY as u32,
             DEFAULT_PITCH as u32,
-            wide("Inter").as_ptr(),
+            wide(face).as_ptr(),
         )
     }
 }

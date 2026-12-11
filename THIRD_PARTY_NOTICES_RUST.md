@@ -46,6 +46,12 @@ The interface embeds unmodified **Inter 4.1 Regular and SemiBold** by Rasmus And
 under the SIL Open Font License 1.1. Font files and the required copyright/license
 notice are in `assets/fonts/`. Source: https://github.com/rsms/inter/releases/tag/v4.1
 The font is registered privately in the receiver process; no system installation is made.
+
+The Simplified Chinese interface embeds **AirBridge Han Sans Regular and Bold**, a
+subset of **Source Han Sans SC** (Adobe) under the SIL Open Font License 1.1, renamed
+because "Source" is a Reserved Font Name. The license is `assets/fonts/LICENSE-SourceHanSans.txt`;
+the subset is reproducible with `scripts/subset-cjk-font.py`.
+Source: https://github.com/adobe-fonts/source-han-sans
 Interface symbols are original line geometry drawn in `src/ui_style.rs`; no SF Pro,
 SF Symbols, Apple logos or other Apple design resources are bundled.
 

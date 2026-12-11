@@ -154,7 +154,7 @@ AirBridge-$version-codec-sources.zip alongside the application release.
 "@
 [IO.File]::WriteAllText("$runtime/README.md",$instructions)
 New-Item -ItemType Directory -Force "$runtime/licenses" | Out-Null
-Copy-Item -LiteralPath "$root/assets/fonts/LICENSE-Inter.txt","$root/source/rust/FFMPEG-LICENSE.txt","$root/source/rust/FFMPEG-BUILD.txt","$root/source/rust/crates/rust-airplay/THIRD_PARTY_NOTICES.md" -Destination "$runtime/licenses"
+Copy-Item -LiteralPath "$root/assets/fonts/LICENSE-Inter.txt","$root/assets/fonts/LICENSE-SourceHanSans.txt","$root/source/rust/FFMPEG-LICENSE.txt","$root/source/rust/FFMPEG-BUILD.txt","$root/source/rust/crates/rust-airplay/THIRD_PARTY_NOTICES.md" -Destination "$runtime/licenses"
 Copy-Item -LiteralPath "$root/source/rust/licenses/X264-COPYING.txt","$root/source/rust/licenses/ZLIB-README.txt" -Destination "$runtime/licenses"
 Copy-Item -LiteralPath $codecStamp -Destination "$runtime/licenses"
 $runtimeHashes = Get-ChildItem -LiteralPath $runtime -File -Recurse | Sort-Object FullName | ForEach-Object {
