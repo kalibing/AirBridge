@@ -85,13 +85,15 @@ impl Display {
                             // Both filters suppress downscale aliasing. Lanczos
                             // retains more edge contrast for small phone text;
                             // area averaging is available for a softer picture.
-                            (if unfiltered {
+                            // ACCURATE_RND is omitted: it disables swscale's SIMD paths
+                            // and the difference is invisible after BGRA conversion.
+                            if unfiltered {
                                 ff::software::scaling::Flags::POINT
                             } else if smooth {
                                 ff::software::scaling::Flags::AREA
                             } else {
                                 ff::software::scaling::Flags::LANCZOS
-                            }) | ff::software::scaling::Flags::ACCURATE_RND,
+                            },
                         )?);
                         last_smooth = Some((smooth, unfiltered));
                         log::info!(
@@ -108,13 +110,18 @@ impl Display {
                     let mut bgra = ff::frame::Video::empty();
                     scaler.as_mut().unwrap().run(&decoded, &mut bgra)?;
                     let row = out_width as usize * 4;
+                    let stride = bgra.stride(0);
                     let mut pixels = Vec::with_capacity(row * out_height as usize);
-                    for line in bgra
-                        .data(0)
-                        .chunks(bgra.stride(0))
-                        .take(out_height as usize)
-                    {
-                        pixels.extend_from_slice(&line[..row]);
+                    if stride == row {
+                        pixels.extend_from_slice(&bgra.data(0)[..row * out_height as usize]);
+                    } else {
+                        for line in bgra
+                            .data(0)
+                            .chunks(stride)
+                            .take(out_height as usize)
+                        {
+                            pixels.extend_from_slice(&line[..row]);
+                        }
                     }
                     Ok(Picture {
                         width: out_width,

@@ -146,7 +146,16 @@ pub fn fonts() {
         }
     });
 }
+// Fonts are cached for the process lifetime: creating a font per text call
+// forces GDI to rebuild glyph caches and font-link fallbacks on every repaint.
 pub fn font(size: i32, bold: bool) -> HFONT {
+    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<(i32, bool), usize>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+    *cache.entry((size, bold)).or_insert_with(|| create_font(size, bold) as usize) as HFONT
+}
+fn create_font(size: i32, bold: bool) -> HFONT {
     fonts();
     unsafe {
         CreateFontW(
@@ -218,19 +227,24 @@ fn supersampled(dc: HDC, r: RECT, draw: impl FnOnce(HDC)) -> bool {
         true
     }
 }
+// GDI+ already antialiases the shape; triple-resolution supersampling is only
+// needed for the plain GDI fallback and was doubling the cost of every repaint.
 pub fn round(dc: HDC, r: RECT, radius: i32, color: u32) {
+    if round_gdiplus(dc, r, radius, color) {
+        return;
+    }
     if !supersampled(dc, r, |buffer| {
-        round_native(
+        round_gdi(
             buffer,
             area(0, 0, (r.right - r.left) * 3, (r.bottom - r.top) * 3),
             radius * 3,
             color,
         )
     }) {
-        round_native(dc, r, radius, color);
+        round_gdi(dc, r, radius, color);
     }
 }
-fn round_native(dc: HDC, r: RECT, radius: i32, color: u32) {
+fn round_gdiplus(dc: HDC, r: RECT, radius: i32, color: u32) -> bool {
     unsafe {
         static GDI_PLUS: OnceLock<bool> = OnceLock::new();
         let ready = *GDI_PLUS.get_or_init(|| {
@@ -273,10 +287,13 @@ fn round_native(dc: HDC, r: RECT, radius: i32, color: u32) {
             if !graphics.is_null() {
                 GdipDeleteGraphics(graphics);
             }
-            if ok {
-                return;
-            }
+            return ok;
         }
+        false
+    }
+}
+fn round_gdi(dc: HDC, r: RECT, radius: i32, color: u32) {
+    unsafe {
         let b = CreateSolidBrush(color);
         let old_b = SelectObject(dc, b);
         let old_p = SelectObject(dc, GetStockObject(NULL_PEN));
@@ -302,7 +319,6 @@ pub fn text(dc: HDC, value: &str, r: RECT, size: i32, bold: bool, color: u32, al
             align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
         SelectObject(dc, old);
-        DeleteObject(f);
     }
 }
 pub fn line(dc: HDC, points: &[(i32, i32)], color: u32, width: i32) {

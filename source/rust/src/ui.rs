@@ -485,21 +485,15 @@ fn paint(hwnd: HWND, provided: Option<HDC>) {
         let target = provided.unwrap_or_else(|| BeginPaint(hwnd, &mut ps));
         let mut rect: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rect);
-        let dc = CreateCompatibleDC(target);
-        let bitmap = CreateCompatibleBitmap(target, rect.right.max(1), rect.bottom.max(1));
-        if dc.is_null() || bitmap.is_null() {
-            if !dc.is_null() {
-                DeleteDC(dc);
-            }
-            if !bitmap.is_null() {
-                DeleteObject(bitmap);
-            }
+        // Reuse one back buffer while the client size is unchanged: allocating a
+        // full-window bitmap for every video frame dominated paint time at 4K.
+        let Some(dc) = receiver_back_buffer(target, rect.right.max(1), rect.bottom.max(1))
+        else {
             if provided.is_none() {
                 EndPaint(hwnd, &ps);
             }
             return;
-        }
-        let previous = SelectObject(dc, bitmap);
+        };
         SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
         let brush = CreateSolidBrush(style::bg());
         FillRect(dc, &rect, brush);
@@ -551,9 +545,13 @@ fn paint(hwnd: HWND, provided: Option<HDC>) {
                 bmi.bmiHeader.biPlanes = 1;
                 bmi.bmiHeader.biBitCount = 32;
                 bmi.bmiHeader.biCompression = BI_RGB;
+                // HALFTONE is costly even for a 1:1 copy; the worker already scaled
+                // the frame to the window, so only resample when sizes differ.
                 SetStretchBltMode(
                     dc,
-                    if RECEIVER.get().is_some_and(|m| lock(m).unfiltered_scaling) {
+                    if ((dw - p.width as i32).abs() <= 1 && (dh - p.height as i32).abs() <= 1)
+                        || RECEIVER.get().is_some_and(|m| lock(m).unfiltered_scaling)
+                    {
                         COLORONCOLOR
                     } else {
                         HALFTONE
@@ -615,13 +613,43 @@ fn paint(hwnd: HWND, provided: Option<HDC>) {
             }
         }
         BitBlt(target, 0, 0, rect.right, rect.bottom, dc, 0, 0, SRCCOPY);
-        SelectObject(dc, previous);
-        DeleteObject(bitmap);
-        DeleteDC(dc);
         if provided.is_none() {
             EndPaint(hwnd, &ps);
         }
     }
+}
+// The receiver window is painted only on the UI thread, so a thread-local cache suffices.
+fn receiver_back_buffer(target: HDC, width: i32, height: i32) -> Option<HDC> {
+    thread_local! {
+        static BUFFER: std::cell::Cell<(usize, usize, usize, i32, i32)> =
+            const { std::cell::Cell::new((0, 0, 0, 0, 0)) };
+    }
+    BUFFER.with(|cell| unsafe {
+        let (dc, bitmap, original, w, h) = cell.get();
+        if dc != 0 && w == width && h == height {
+            return Some(dc as HDC);
+        }
+        if dc != 0 {
+            SelectObject(dc as HDC, original as HGDIOBJ);
+            DeleteObject(bitmap as HGDIOBJ);
+            DeleteDC(dc as HDC);
+            cell.set((0, 0, 0, 0, 0));
+        }
+        let dc = CreateCompatibleDC(target);
+        let bitmap = CreateCompatibleBitmap(target, width, height);
+        if dc.is_null() || bitmap.is_null() {
+            if !dc.is_null() {
+                DeleteDC(dc);
+            }
+            if !bitmap.is_null() {
+                DeleteObject(bitmap);
+            }
+            return None;
+        }
+        let original = SelectObject(dc, bitmap);
+        cell.set((dc as usize, bitmap as usize, original as usize, width, height));
+        Some(dc)
+    })
 }
 fn rotate(p: &crate::media::Picture, degrees: u32) -> crate::media::Picture {
     let (w, h) = if degrees == 180 {
