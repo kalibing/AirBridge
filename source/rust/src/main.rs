@@ -51,24 +51,22 @@ fn option(name: &str) -> Option<String> {
     let args = std::env::args().collect::<Vec<_>>();
     args.windows(2).find(|p| p[0] == name).map(|p| p[1].clone())
 }
-fn receiver(root: PathBuf) -> Result<i32, Box<dyn std::error::Error>> {
-    ffmpeg_next::init()?;
+/// Set by the UI to restart the AirPlay service in place with freshly saved
+/// settings; the receiver window stays open instead of the process restarting.
+pub static SERVICE_RESTART: AtomicBool = AtomicBool::new(false);
+pub fn restart_service() {
+    SERVICE_RESTART.store(true, Ordering::Release);
+}
+fn settings_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let appdata = std::env::var_os("APPDATA").ok_or("APPDATA is missing")?;
-    let mut settings =
-        settings::Settings::load(PathBuf::from(appdata).join("AirPlay-Windows/settings.ini"))?;
-    i18n::initialize(&mut settings);
-    let data = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or("LOCALAPPDATA is missing")?
-        .join("AirBridge");
-    let seed = settings::identity(&data.join("rust-identity.key"))?;
-    let headless = std::env::args().any(|a| a == "--headless");
-    let model = Arc::new(Mutex::new(media::Model {
-        status: "Ready — select AirBridge in Screen Mirroring".into(),
-        smooth_scaling: settings.flag("mirror_smooth_scaling", false),
-        unfiltered_scaling: settings.flag("mirror_unfiltered_scaling", false),
-        ..Default::default()
-    }));
+    Ok(PathBuf::from(appdata).join("AirPlay-Windows/settings.ini"))
+}
+fn service_config(
+    settings: &settings::Settings,
+    seed: [u8; 32],
+    model: &Arc<Mutex<media::Model>>,
+    headless: bool,
+) -> Result<rust_airplay::Config, Box<dyn std::error::Error>> {
     let playback: Arc<dyn rust_airplay::Renderer> = if headless {
         Arc::new(rust_airplay::NullRenderer::new())
     } else {
@@ -102,6 +100,40 @@ fn receiver(root: PathBuf) -> Result<i32, Box<dyn std::error::Error>> {
     config.display.height = height.into();
     config.display.max_fps = settings.number("max_fps", 60, 1, 120).into();
     config.display.refresh_rate = settings.number("refresh_rate", 60, 24, 240) as f64;
+    config.on_metadata = Some(Arc::new({
+        let model = model.clone();
+        move |bytes| {
+            let text = rust_airplay::media::dmap::text(bytes);
+            media::lock(&model).metadata = text;
+        }
+    }));
+    config.on_artwork = Some(Arc::new({
+        let model = model.clone();
+        move |mime, bytes| match media::artwork(mime, bytes) {
+            Ok(p) => media::lock(&model).artwork = Some(Arc::new(p)),
+            Err(e) => log::warn!("artwork rejected: {e}"),
+        }
+    }));
+    Ok(config)
+}
+fn receiver(root: PathBuf) -> Result<i32, Box<dyn std::error::Error>> {
+    ffmpeg_next::init()?;
+    let mut settings = settings::Settings::load(settings_path()?)?;
+    i18n::initialize(&mut settings);
+    let data = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or("LOCALAPPDATA is missing")?
+        .join("AirBridge");
+    let seed = settings::identity(&data.join("rust-identity.key"))?;
+    let headless = std::env::args().any(|a| a == "--headless");
+    let model = Arc::new(Mutex::new(media::Model {
+        status: "Ready — select AirBridge in Screen Mirroring".into(),
+        smooth_scaling: settings.flag("mirror_smooth_scaling", false),
+        unfiltered_scaling: settings.flag("mirror_unfiltered_scaling", false),
+        show_stats: settings.flag("show_stats", false),
+        ..Default::default()
+    }));
+    let mut config = service_config(&settings, seed, &model, headless)?;
     let preview_stop = Arc::new(AtomicBool::new(false));
     let preview = if let Some(path) = option("--preview-fixture") {
         config.advertise = false;
@@ -153,20 +185,6 @@ fn receiver(root: PathBuf) -> Result<i32, Box<dyn std::error::Error>> {
     } else {
         None
     };
-    config.on_metadata = Some(Arc::new({
-        let model = model.clone();
-        move |bytes| {
-            let text = rust_airplay::media::dmap::text(bytes);
-            media::lock(&model).metadata = text;
-        }
-    }));
-    config.on_artwork = Some(Arc::new({
-        let model = model.clone();
-        move |mime, bytes| match media::artwork(mime, bytes) {
-            Ok(p) => media::lock(&model).artwork = Some(Arc::new(p)),
-            Err(e) => log::warn!("artwork rejected: {e}"),
-        }
-    }));
     let duration = option("--duration-seconds")
         .map(|s| s.parse::<u64>())
         .transpose()?;
@@ -178,23 +196,69 @@ fn receiver(root: PathBuf) -> Result<i32, Box<dyn std::error::Error>> {
         config.advertise,
         root.display()
     );
+    let service_model = model.clone();
     let work = move || -> Result<(), String> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(3)
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        let result = runtime.block_on(rust_airplay::serve(config, async move {
-            if let Some(seconds) = duration {
-                tokio::select! { _ = stopped => {}, _ = tokio::time::sleep(Duration::from_secs(seconds)) => {} }
-            } else { let _ = stopped.await; }
-        })).map_err(|e|e.to_string());
-        runtime.shutdown_timeout(Duration::from_secs(2));
-        if let Err(e) = &result {
-            log::error!("receiver failed: {e}");
-            RECEIVER_FAILED.store(true, Ordering::Release);
+        // serve() needs a 'static shutdown future, so the stop signal and the
+        // optional run limit are folded into one flag that each run polls.
+        let quit = Arc::new(AtomicBool::new(false));
+        runtime.spawn({
+            let quit = quit.clone();
+            async move {
+                match duration {
+                    Some(seconds) => {
+                        tokio::select! {
+                            _ = stopped => {}
+                            _ = tokio::time::sleep(Duration::from_secs(seconds)) => {}
+                        }
+                    }
+                    None => {
+                        let _ = stopped.await;
+                    }
+                }
+                quit.store(true, Ordering::Release);
+            }
+        });
+        loop {
+            let shutdown = {
+                let quit = quit.clone();
+                async move {
+                    while !quit.load(Ordering::Acquire)
+                        && !SERVICE_RESTART.swap(false, Ordering::AcqRel)
+                    {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            };
+            let result = runtime
+                .block_on(rust_airplay::serve(config, shutdown))
+                .map_err(|e| e.to_string());
+            if let Err(e) = &result {
+                log::error!("receiver failed: {e}");
+                RECEIVER_FAILED.store(true, Ordering::Release);
+            }
+            if result.is_err() || quit.load(Ordering::Acquire) {
+                runtime.shutdown_timeout(Duration::from_secs(2));
+                return result;
+            }
+            // Restart in place: reload the saved settings and serve again.
+            log::info!("restarting AirPlay service with updated settings");
+            std::thread::sleep(Duration::from_millis(300));
+            config = settings_path()
+                .map_err(|e| e.to_string())
+                .and_then(|path| settings::Settings::load(path).map_err(|e| e.to_string()))
+                .and_then(|s| {
+                    service_config(&s, seed, &service_model, headless).map_err(|e| e.to_string())
+                })
+                .inspect_err(|e| {
+                    log::error!("cannot rebuild receiver configuration: {e}");
+                    RECEIVER_FAILED.store(true, Ordering::Release);
+                })?;
         }
-        result
     };
     if headless {
         work().map_err(io::Error::other)?;

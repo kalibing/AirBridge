@@ -43,6 +43,7 @@ impl Display {
                     }
                     (slot.frame.take().unwrap(), slot.epoch)
                 };
+                let arrived = decoded.pts();
                 let result = (|| -> Result<Picture, ff::Error> {
                     if decoded.format() == ff::format::Pixel::D3D11 {
                         let mut downloaded = ff::frame::Video::empty();
@@ -168,6 +169,16 @@ impl Display {
                         }
                         displayed += 1;
                         m.frames += 1;
+                        if let Some(arrived) = arrived {
+                            let ms = (crate::media::clock_us() - arrived) as f32 / 1000.0;
+                            if (0.0..10_000.0).contains(&ms) {
+                                m.latency_ms = if m.latency_ms == 0.0 {
+                                    ms
+                                } else {
+                                    m.latency_ms * 0.9 + ms * 0.1
+                                };
+                            }
+                        }
                         m.picture = Some(Arc::new(picture));
                         crate::ui::notify_video_frame();
                         if displayed == 1 || displayed.is_multiple_of(120) {

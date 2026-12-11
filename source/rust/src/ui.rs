@@ -32,6 +32,7 @@ const SMOOTH_SCALING: usize = 112;
 const UNFILTERED_SCALING: usize = 113;
 const VIEW_MENU: usize = 114;
 const MORE_MENU: usize = 115;
+const STATS: usize = 116;
 const THEME_SYSTEM: usize = 213;
 const THEME_DARK: usize = 215;
 const CLOSE_SETTINGS: usize = 216;
@@ -67,6 +68,9 @@ type DisplaySignature = (u64, u64, u32, bool, bool, String);
 static LAST_PAINT: Mutex<Option<(DisplaySignature, std::time::Instant)>> = Mutex::new(None);
 type RotatedPicture = (u64, u64, u32, Arc<crate::media::Picture>);
 static ROTATED: Mutex<Option<RotatedPicture>> = Mutex::new(None);
+/// Last statistics sample: (time, displayed frames, video bytes, fps, Mbps).
+type StatsSample = (std::time::Instant, u64, u64, f32, f32);
+static STATS_SAMPLE: Mutex<Option<StatsSample>> = Mutex::new(None);
 
 unsafe fn add_menu(menu: HMENU, id: usize, name: &str) {
     unsafe {
@@ -257,6 +261,17 @@ fn rebuild_receiver_menu() {
         add_menu(display, SHARP_SCALING, tr("scaling_sharp"));
         add_menu(display, SMOOTH_SCALING, tr("scaling_smooth"));
         add_menu(display, UNFILTERED_SCALING, tr("scaling_unfiltered"));
+        add_menu(display, STATS, tr("show_stats"));
+        CheckMenuItem(
+            display,
+            STATS as u32,
+            MF_BYCOMMAND
+                | if RECEIVER.get().is_some_and(|m| lock(m).show_stats) {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+        );
         let unfiltered = RECEIVER.get().is_some_and(|m| lock(m).unfiltered_scaling);
         let smooth = RECEIVER.get().is_some_and(|m| lock(m).smooth_scaling);
         CheckMenuRadioItem(
@@ -338,15 +353,36 @@ unsafe extern "system" fn receiver_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                         PostMessageW(hwnd, WM_COMMAND, choice, 0);
                     }
                 },
-                RECONNECT => unsafe {
-                    DestroyWindow(hwnd);
-                    PostQuitMessage(2);
-                },
+                // Restart only the AirPlay service; the window stays open.
+                RECONNECT => crate::restart_service(),
                 EXIT => unsafe {
                     DestroyWindow(hwnd);
                 },
                 LOGS => open_logs(),
                 FULLSCREEN => toggle_fullscreen(hwnd),
+                STATS => {
+                    let show = RECEIVER.get().is_some_and(|m| {
+                        let mut m = lock(m);
+                        m.show_stats = !m.show_stats;
+                        m.show_stats
+                    });
+                    *lock(&STATS_SAMPLE) = None;
+                    if let Some(config) = CONFIG.get() {
+                        let mut settings = lock(config);
+                        settings.set("show_stats", u8::from(show));
+                        if let Err(error) = settings.save() {
+                            log::warn!("cannot save statistics overlay: {error}");
+                        }
+                    }
+                    unsafe {
+                        CheckMenuItem(
+                            GetSubMenu(*lock(&RECEIVER_MENU) as HMENU, 1),
+                            STATS as u32,
+                            MF_BYCOMMAND | if show { MF_CHECKED } else { MF_UNCHECKED },
+                        );
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
                 SHARP_SCALING | SMOOTH_SCALING | UNFILTERED_SCALING => {
                     let unfiltered = wp & 0xffff == UNFILTERED_SCALING;
                     let smooth = wp & 0xffff == SMOOTH_SCALING;
@@ -575,6 +611,7 @@ fn paint(hwnd: HWND, provided: Option<HDC>) {
                     DIB_RGB_COLORS,
                     SRCCOPY,
                 );
+                draw_stats(dc, top, model);
             } else {
                 let name = CONFIG
                     .get()
@@ -618,6 +655,67 @@ fn paint(hwnd: HWND, provided: Option<HDC>) {
         if provided.is_none() {
             EndPaint(hwnd, &ps);
         }
+    }
+}
+/// FPS, bitrate, latency and stream size in the top-left corner of the video.
+fn draw_stats(dc: HDC, top: i32, model: &Arc<Mutex<Model>>) {
+    let (show, frames, bytes, latency, size, codec) = {
+        let m = lock(model);
+        (
+            m.show_stats,
+            m.frames,
+            m.video_bytes,
+            m.latency_ms,
+            m.stream_size,
+            m.codec,
+        )
+    };
+    if !show {
+        return;
+    }
+    let (fps, mbps) = {
+        let mut sample = lock(&STATS_SAMPLE);
+        let now = std::time::Instant::now();
+        match *sample {
+            Some((time, _, _, fps, mbps)) if now.duration_since(time).as_secs_f32() < 1.0 => {
+                (fps, mbps)
+            }
+            Some((time, f, b, _, _)) => {
+                let seconds = now.duration_since(time).as_secs_f32();
+                let fps = frames.saturating_sub(f) as f32 / seconds;
+                let mbps = bytes.saturating_sub(b) as f32 * 8.0 / seconds / 1_000_000.0;
+                *sample = Some((now, frames, bytes, fps, mbps));
+                (fps, mbps)
+            }
+            None => {
+                *sample = Some((now, frames, bytes, 0.0, 0.0));
+                (0.0, 0.0)
+            }
+        }
+    };
+    let lines = [
+        format!("FPS  {fps:.0}"),
+        format!("{}  {mbps:.1} Mbps", tr("stats_bitrate")),
+        format!("{}  {latency:.0} ms", tr("stats_latency")),
+        format!("{}  {}×{} {codec}", tr("stats_resolution"), size.0, size.1),
+    ];
+    let (x, y) = (12, top + 12);
+    style::round(
+        dc,
+        style::area(x, y, 230, 16 + 22 * lines.len() as i32),
+        10,
+        style::rgb(20, 20, 24),
+    );
+    for (index, line) in lines.iter().enumerate() {
+        style::text(
+            dc,
+            line,
+            style::area(x + 12, y + 8 + 22 * index as i32, 210, 22),
+            13,
+            false,
+            style::rgb(235, 235, 240),
+            DT_LEFT,
+        );
     }
 }
 // The receiver window is painted only on the UI thread, so a thread-local cache suffices.
@@ -1253,11 +1351,12 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         match next.save() {
             Ok(()) => {
                 *cfg = next;
+                // Apply in place: close the panel and restart the AirPlay service
+                // with the saved settings instead of relaunching the receiver.
                 unsafe {
-                    remember_window(GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) as HWND, "main");
                     DestroyWindow(hwnd);
-                    PostQuitMessage(2);
                 }
+                crate::restart_service();
             }
             Err(e) => crate::platform::error(&format!("{}: {e}", tr("error_save"))),
         }

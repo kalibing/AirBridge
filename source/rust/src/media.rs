@@ -40,6 +40,23 @@ pub struct Model {
     pub smooth_scaling: bool,
     pub unfiltered_scaling: bool,
     pub recorder: Option<Arc<crate::recording::Recorder>>,
+    /// Compressed video bytes received; the UI derives the bitrate from it.
+    pub video_bytes: u64,
+    /// Smoothed time from a packet's arrival to its picture being ready to paint.
+    pub latency_ms: f32,
+    /// Coded size and codec of the current stream, for the statistics overlay.
+    pub stream_size: (u32, u32),
+    pub codec: &'static str,
+    pub show_stats: bool,
+}
+/// Microseconds on a process-local monotonic clock. Stamped into packet PTS on
+/// arrival so the display worker can measure the receive-to-present latency.
+pub fn clock_us() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as i64
 }
 #[derive(Debug)]
 pub struct Playback {
@@ -96,6 +113,7 @@ impl Renderer for Playback {
             }
         }
         let decoder = context.decoder().video().map_err(fail)?;
+        lock(&self.model).codec = if id == ff::codec::Id::HEVC { "HEVC" } else { "H.264" };
         let generation = self.video_generation.fetch_add(1, Ordering::Relaxed) + 1;
         {
             let mut m = lock(&self.model);
@@ -255,7 +273,11 @@ impl Video {
             {
                 return Err(fail("Video dimensions exceed safe limit"));
             }
-            lock(&self.model).decoded_frames += 1;
+            {
+                let mut m = lock(&self.model);
+                m.decoded_frames += 1;
+                m.stream_size = (w, h);
+            }
             self.display.push(decoded);
             decoded = ff::frame::Video::empty();
         }
@@ -279,8 +301,12 @@ unsafe extern "C" fn hardware_format(
 }
 impl VideoStream for Video {
     fn push(&self, frame: VideoFrame) -> Result<(), RenderError> {
-        if lock(&self.model).generation != self.generation {
-            return Ok(());
+        {
+            let mut m = lock(&self.model);
+            if m.generation != self.generation {
+                return Ok(());
+            }
+            m.video_bytes += frame.data.len() as u64;
         }
         if frame.data.len() > 16 * 1024 * 1024 {
             return Err(fail("Oversized video packet"));
@@ -289,7 +315,8 @@ impl VideoStream for Video {
         if s.closed {
             return Ok(());
         }
-        let packet = ff::Packet::copy(&frame.data); // FFmpeg-owned padded copy; never borrow unpadded network bytes.
+        let mut packet = ff::Packet::copy(&frame.data); // FFmpeg-owned padded copy; never borrow unpadded network bytes.
+        packet.set_pts(Some(clock_us()));
         match s.decoder.send_packet(&packet) {
             Err(ff::Error::Other { errno: 11 }) => {
                 self.drain(&mut s)?;
