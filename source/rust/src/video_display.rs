@@ -56,6 +56,12 @@ impl Display {
                         if result < 0 {
                             return Err(ff::Error::from(result));
                         }
+                        // av_hwframe_transfer_data copies pixels only. Without the
+                        // colour metadata a full-range stream was read as limited
+                        // range and stretched: blown-out, over-exposed highlights.
+                        unsafe {
+                            ff::ffi::av_frame_copy_props(downloaded.as_mut_ptr(), decoded.as_ptr());
+                        }
                         decoded = downloaded;
                     }
                     let recorder = lock(&model).recorder.clone();
@@ -85,8 +91,9 @@ impl Display {
                             ff::format::Pixel::BGRA,
                             out_width,
                             out_height,
-                            // Both filters suppress downscale aliasing. Lanczos
-                            // retains more edge contrast for small phone text;
+                            // Both filters suppress downscale aliasing. Bicubic keeps
+                            // text crisp without Lanczos' ringing halos, which made the
+                            // picture look over-sharpened next to the device itself;
                             // area averaging is available for a softer picture.
                             // ACCURATE_RND is omitted: it disables swscale's SIMD paths
                             // and the difference is invisible after BGRA conversion.
@@ -95,7 +102,7 @@ impl Display {
                             } else if smooth {
                                 ff::software::scaling::Flags::AREA
                             } else {
-                                ff::software::scaling::Flags::LANCZOS
+                                ff::software::scaling::Flags::BICUBIC
                             },
                         )?);
                         // swscale assumes BT.601 limited range for NV12/YUV420P unless
@@ -117,7 +124,7 @@ impl Display {
                         last_smooth = Some((smooth, unfiltered));
                         last_color = Some(color);
                         log::info!(
-                            "display video format {width}x{height} -> {out_width}x{out_height} scaling={}",
+                            "display video format {width}x{height} -> {out_width}x{out_height} colour={color:?} scaling={}",
                             if unfiltered {
                                 "unfiltered-nearest"
                             } else if smooth {
