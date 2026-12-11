@@ -198,38 +198,38 @@ fn receiver(root: PathBuf) -> Result<i32, Box<dyn std::error::Error>> {
     );
     let service_model = model.clone();
     let work = move || -> Result<(), String> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(3)
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
         // serve() needs a 'static shutdown future, so the stop signal and the
         // optional run limit are folded into one flag that each run polls.
         let quit = Arc::new(AtomicBool::new(false));
-        runtime.spawn({
+        std::thread::spawn({
             let quit = quit.clone();
-            async move {
-                match duration {
-                    Some(seconds) => {
-                        tokio::select! {
-                            _ = stopped => {}
-                            _ = tokio::time::sleep(Duration::from_secs(seconds)) => {}
-                        }
-                    }
-                    None => {
-                        let _ = stopped.await;
-                    }
-                }
+            move || {
+                let _ = stopped.blocking_recv();
                 quit.store(true, Ordering::Release);
             }
         });
+        let deadline = duration.map(|seconds| std::time::Instant::now() + Duration::from_secs(seconds));
         loop {
+            // A fresh runtime per run: shutting it down ends every connection and
+            // stream task of the previous run, so the device cannot keep talking
+            // to a stale session after an in-place restart.
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(3)
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
             let shutdown = {
                 let quit = quit.clone();
                 async move {
-                    while !quit.load(Ordering::Acquire)
-                        && !SERVICE_RESTART.swap(false, Ordering::AcqRel)
-                    {
+                    loop {
+                        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                            quit.store(true, Ordering::Release);
+                        }
+                        if quit.load(Ordering::Acquire)
+                            || SERVICE_RESTART.swap(false, Ordering::AcqRel)
+                        {
+                            break;
+                        }
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 }
@@ -241,12 +241,20 @@ fn receiver(root: PathBuf) -> Result<i32, Box<dyn std::error::Error>> {
                 log::error!("receiver failed: {e}");
                 RECEIVER_FAILED.store(true, Ordering::Release);
             }
+            runtime.shutdown_timeout(Duration::from_secs(2));
             if result.is_err() || quit.load(Ordering::Acquire) {
-                runtime.shutdown_timeout(Duration::from_secs(2));
                 return result;
             }
-            // Restart in place: reload the saved settings and serve again.
+            // Restart in place: retire the old session's picture and display
+            // worker (they check the generation), then serve the saved settings.
             log::info!("restarting AirPlay service with updated settings");
+            {
+                let mut m = media::lock(&service_model);
+                m.generation += 1;
+                m.picture = None;
+                m.frames = 0;
+                m.decoded_frames = 0;
+            }
             std::thread::sleep(Duration::from_millis(300));
             config = settings_path()
                 .map_err(|e| e.to_string())

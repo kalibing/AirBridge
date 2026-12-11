@@ -68,10 +68,13 @@ pub struct Playback {
 }
 impl Playback {
     pub fn new(model: Arc<Mutex<Model>>) -> Self {
+        // Continue numbering after any previous service run sharing this model,
+        // so a restarted service never reuses a stale session's generation.
+        let generation = lock(&model).generation;
         Self {
             model,
             gain: Arc::new(AtomicU32::new(1f32.to_bits())),
-            video_generation: AtomicU64::new(0),
+            video_generation: AtomicU64::new(generation),
             audio_generation: Arc::new(AtomicU64::new(0)),
             hardware: true,
         }
