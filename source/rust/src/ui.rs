@@ -38,6 +38,9 @@ const CLOSE_SETTINGS: usize = 216;
 static RECEIVER_MENU: Mutex<usize> = Mutex::new(0);
 const LANGUAGE: usize = 217;
 const LANGUAGE_CHOICE: usize = 400;
+const FPS_CHOICE: usize = 430;
+// AirPlay mirroring frame-rate caps offered in settings; 90/120 need a ProMotion device.
+const FPS_OPTIONS: [u32; 4] = [30, 60, 90, 120];
 const LANGUAGE_CHANGED: u32 = WM_APP + 4;
 static RECEIVER_WINDOW: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
     std::sync::atomic::AtomicPtr::new(ptr::null_mut());
@@ -849,7 +852,6 @@ fn settings_window(owner: HWND) -> io::Result<()> {
             (cfg.name(), 130),
             (manual_width.to_string(), 399),
             (manual_height.to_string(), 399),
-            (cfg.number("max_fps", 60, 1, 60).to_string(), 452),
         ]
         .iter()
         .enumerate()
@@ -857,8 +859,7 @@ fn settings_window(owner: HWND) -> io::Result<()> {
             let (x, w) = match index {
                 0 => (260, 248),
                 1 => (381, 40),
-                2 => (457, 40),
-                _ => (446, 22),
+                _ => (457, 40),
             };
             control(
                 hwnd,
@@ -893,11 +894,23 @@ fn settings_window(owner: HWND) -> io::Result<()> {
                 SendMessageW(
                     GetDlgItem(hwnd, (PROFILE + index) as i32),
                     EM_SETLIMITTEXT,
-                    if index == 3 { 3 } else { 5 },
+                    5,
                     0,
                 );
             }
         }
+        // Frame rate is a fixed list: an owner-drawn selector holding the number as its text.
+        control(
+            hwnd,
+            "BUTTON",
+            &cfg.number("max_fps", 60, 1, 120).to_string(),
+            BS_OWNERDRAW as u32,
+            384,
+            444,
+            120,
+            36,
+            PROFILE + 3,
+        );
         for (id, x, w) in [(213, 260, 82), (214, 342, 82), (215, 424, 82)] {
             control(hwnd, "BUTTON", "", BS_OWNERDRAW as u32, x, 177, w, 28, id);
         }
@@ -1045,8 +1058,47 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
     if msg == WM_COMMAND {
         let id = wp & 0xffff;
         let event = (wp >> 16) as u32;
-        if (PROFILE + 1..=PROFILE + 3).contains(&id) && [EN_CHANGE, EN_KILLFOCUS].contains(&event) {
+        if (PROFILE + 1..=PROFILE + 2).contains(&id) && [EN_CHANGE, EN_KILLFOCUS].contains(&event) {
             normalize_numeric(hwnd, id, event == EN_KILLFOCUS);
+            return 0;
+        }
+        if id == PROFILE + 3 {
+            unsafe {
+                let selector = GetDlgItem(hwnd, id as i32);
+                let mut buf = [0u16; 16];
+                let n = GetWindowTextW(selector, buf.as_mut_ptr(), 16);
+                let current = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+                let menu = CreatePopupMenu();
+                for (index, fps) in FPS_OPTIONS.iter().enumerate() {
+                    add_menu(menu, FPS_CHOICE + index, &format!("{fps} FPS"));
+                    if current == fps.to_string() {
+                        CheckMenuRadioItem(
+                            menu,
+                            FPS_CHOICE as u32,
+                            (FPS_CHOICE + FPS_OPTIONS.len() - 1) as u32,
+                            (FPS_CHOICE + index) as u32,
+                            MF_BYCOMMAND,
+                        );
+                    }
+                }
+                let mut r = std::mem::zeroed();
+                GetWindowRect(selector, &mut r);
+                let choice = TrackPopupMenu(
+                    menu,
+                    TPM_RETURNCMD | TPM_RIGHTALIGN,
+                    r.right,
+                    r.bottom + 4,
+                    0,
+                    hwnd,
+                    ptr::null(),
+                ) as usize;
+                DestroyMenu(menu);
+                if (FPS_CHOICE..FPS_CHOICE + FPS_OPTIONS.len()).contains(&choice) {
+                    let fps = FPS_OPTIONS[choice - FPS_CHOICE].to_string();
+                    SetWindowTextW(selector, wide(&fps).as_ptr());
+                    InvalidateRect(selector, ptr::null(), 0);
+                }
+            }
             return 0;
         }
         if id == LANGUAGE {
@@ -1094,7 +1146,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             i18n::set(index);
             unsafe {
                 // Text fields keep the font they were created with; refresh it for the new face.
-                for id in PROFILE..=PROFILE + 3 {
+                for id in PROFILE..=PROFILE + 2 {
                     SendMessageW(
                         GetDlgItem(hwnd, id as i32),
                         WM_SETFONT,
@@ -1154,7 +1206,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         return 0;
     }
     if msg == WM_COMMAND && wp & 0xffff == SAVE {
-        for id in PROFILE + 1..=PROFILE + 3 {
+        for id in PROFILE + 1..=PROFILE + 2 {
             normalize_numeric(hwnd, id, true);
         }
         let mut values = Vec::new();
@@ -1172,7 +1224,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             .all(|v| v.parse::<u32>().is_ok_and(|n| (320..=8192).contains(&n)));
         let fps_valid = values[3]
             .parse::<u32>()
-            .is_ok_and(|n| (1..=60).contains(&n));
+            .is_ok_and(|n| (1..=120).contains(&n));
         if name.is_empty()
             || name.len() > 50
             || name.contains(['.', '\\', '\r', '\n'])
@@ -1425,7 +1477,7 @@ fn align_edit_caret(hwnd: HWND, recreate: bool, name: bool) {
 fn numeric_text(old: &str, id: usize, finalize: bool) -> String {
     let digits: String = old.chars().filter(char::is_ascii_digit).collect();
     let fps = id == PROFILE + 3;
-    let max = if fps { 60 } else { 8192 };
+    let max = if fps { 120 } else { 8192 };
     let min = if fps { 1 } else { 320 };
     if digits.is_empty() {
         if finalize {
@@ -1566,16 +1618,6 @@ fn paint_settings(hwnd: HWND, provided: Option<HDC>) {
                 DT_CENTER,
             );
         }
-        style::round(dc, style::area(440, 444, 64, 36), 9, style::bg());
-        style::text(
-            dc,
-            "FPS",
-            style::area(472, 447, 25, 30),
-            12,
-            false,
-            style::secondary(),
-            DT_CENTER,
-        );
         for y in [165, 219, 383, 437, 584] {
             style::fill(dc, style::area(42, y, 460, 1), style::line_color());
         }

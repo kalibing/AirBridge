@@ -123,7 +123,7 @@ pub fn reveal(hwnd: HWND) {
         let frame = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Frame;
         if !frame.is_null() {
             (*frame).started = Instant::now();
-            SetTimer(hwnd, 1, 16, None);
+            SetTimer(hwnd, 1, USER_TIMER_MINIMUM, None);
         }
     }
 }

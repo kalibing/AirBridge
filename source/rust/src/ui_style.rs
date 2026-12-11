@@ -259,18 +259,20 @@ pub fn round(dc: HDC, r: RECT, radius: i32, color: u32) {
         round_gdi(dc, r, radius, color);
     }
 }
+fn gdiplus_ready() -> bool {
+    static GDI_PLUS: OnceLock<bool> = OnceLock::new();
+    *GDI_PLUS.get_or_init(|| unsafe {
+        let mut token = 0;
+        let input = GdiplusStartupInput {
+            GdiplusVersion: 1,
+            ..std::mem::zeroed()
+        };
+        GdiplusStartup(&mut token, &input, ptr::null_mut()) == 0
+    })
+}
 fn round_gdiplus(dc: HDC, r: RECT, radius: i32, color: u32) -> bool {
     unsafe {
-        static GDI_PLUS: OnceLock<bool> = OnceLock::new();
-        let ready = *GDI_PLUS.get_or_init(|| {
-            let mut token = 0;
-            let input = GdiplusStartupInput {
-                GdiplusVersion: 1,
-                ..std::mem::zeroed()
-            };
-            GdiplusStartup(&mut token, &input, ptr::null_mut()) == 0
-        });
-        if ready {
+        if gdiplus_ready() {
             let mut graphics = ptr::null_mut();
             let mut path = ptr::null_mut();
             let mut brush = ptr::null_mut();
@@ -345,6 +347,9 @@ pub fn line(dc: HDC, points: &[(i32, i32)], color: u32, width: i32) {
     let top = points.iter().map(|p| p.1).min().unwrap() - pad;
     let right = points.iter().map(|p| p.0).max().unwrap() + pad;
     let bottom = points.iter().map(|p| p.1).max().unwrap() + pad;
+    if line_gdiplus(dc, points, color, width) {
+        return;
+    }
     let r = area(left, top, right - left, bottom - top);
     if !supersampled(dc, r, |buffer| {
         let scaled: Vec<_> = points
@@ -354,6 +359,35 @@ pub fn line(dc: HDC, points: &[(i32, i32)], color: u32, width: i32) {
         line_native(buffer, &scaled, color, width * 3);
     }) {
         line_native(dc, points, color, width);
+    }
+}
+// Antialiased strokes straight from GDI+, like round(): no 3x off-screen pass.
+fn line_gdiplus(dc: HDC, points: &[(i32, i32)], color: u32, width: i32) -> bool {
+    if !gdiplus_ready() {
+        return false;
+    }
+    unsafe {
+        let mut graphics = ptr::null_mut();
+        let mut pen = ptr::null_mut();
+        let argb = 0xff000000 | ((color & 255) << 16) | (color & 0xff00) | ((color >> 16) & 255);
+        let ok = GdipCreateFromHDC(dc, &mut graphics) == 0
+            && GdipCreatePen1(argb, width as f32, UnitPixel, &mut pen) == 0;
+        if ok {
+            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias8x8);
+            GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf);
+            GdipSetPenStartCap(pen, LineCapRound);
+            GdipSetPenEndCap(pen, LineCapRound);
+            GdipSetPenLineJoin(pen, LineJoinRound);
+            let gp: Vec<Point> = points.iter().map(|&(x, y)| Point { X: x, Y: y }).collect();
+            GdipDrawLinesI(graphics, pen, gp.as_ptr(), gp.len() as i32);
+        }
+        if !pen.is_null() {
+            GdipDeletePen(pen);
+        }
+        if !graphics.is_null() {
+            GdipDeleteGraphics(graphics);
+        }
+        ok
     }
 }
 fn line_native(dc: HDC, points: &[(i32, i32)], color: u32, width: i32) {
@@ -370,16 +404,52 @@ fn line_native(dc: HDC, points: &[(i32, i32)], color: u32, width: i32) {
         DeleteObject(pen);
     }
 }
+// Owner-drawn buttons are composed off-screen and copied once, so a press
+// never shows the background, shape and label appearing one after another.
 pub fn button(draw: &DRAWITEMSTRUCT) {
+    let r = draw.rcItem;
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    unsafe {
+        let buffer = CreateCompatibleDC(draw.hDC);
+        let bitmap = CreateCompatibleBitmap(draw.hDC, w.max(1), h.max(1));
+        if buffer.is_null() || bitmap.is_null() {
+            if !buffer.is_null() {
+                DeleteDC(buffer);
+            }
+            if !bitmap.is_null() {
+                DeleteObject(bitmap);
+            }
+            button_direct(draw);
+            return;
+        }
+        let old = SelectObject(buffer, bitmap);
+        // rcItem of a button is always its own client rect, origin (0, 0).
+        let mut local = *draw;
+        local.hDC = buffer;
+        button_direct(&local);
+        BitBlt(draw.hDC, r.left, r.top, w, h, buffer, 0, 0, SRCCOPY);
+        SelectObject(buffer, old);
+        DeleteObject(bitmap);
+        DeleteDC(buffer);
+    }
+}
+fn button_direct(draw: &DRAWITEMSTRUCT) {
     let dc = draw.hDC;
     let r = draw.rcItem;
     let id = draw.CtlID;
-    if id == 217 {
+    if id == 217 || id == 203 {
         fill(dc, r, white());
         round(dc, r, 10, bg());
+        let label = if id == 203 {
+            let mut buffer = [0u16; 16];
+            let len = unsafe { GetWindowTextW(draw.hwndItem, buffer.as_mut_ptr(), 16) };
+            format!("{} FPS", String::from_utf16_lossy(&buffer[..len.max(0) as usize]))
+        } else {
+            crate::i18n::LANGUAGES[crate::i18n::index()].1.to_string()
+        };
         text(
             dc,
-            crate::i18n::LANGUAGES[crate::i18n::index()].1,
+            &label,
             area(10, 0, r.right - r.left - 40, r.bottom - r.top),
             14,
             false,
@@ -676,7 +746,9 @@ pub unsafe extern "system" fn switch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                     (*state).from = (*state).position;
                     (*state).checked = !(*state).checked;
                     (*state).started = std::time::Instant::now();
-                    SetTimer(hwnd, 1, 16, None);
+                    // USER_TIMER_MINIMUM fires on every scheduler tick (~64 fps);
+                    // 16 ms rounds up to two ticks and halved the animation rate.
+                    SetTimer(hwnd, 1, USER_TIMER_MINIMUM, None);
                     InvalidateRect(hwnd, ptr::null(), 0);
                     SendMessageW(
                         GetParent(hwnd),

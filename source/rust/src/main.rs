@@ -100,7 +100,7 @@ fn receiver(root: PathBuf) -> Result<i32, Box<dyn std::error::Error>> {
     let (width, height) = settings.resolution();
     config.display.width = width.into();
     config.display.height = height.into();
-    config.display.max_fps = settings.number("max_fps", 60, 1, 60).into();
+    config.display.max_fps = settings.number("max_fps", 60, 1, 120).into();
     config.display.refresh_rate = settings.number("refresh_rate", 60, 24, 240) as f64;
     let preview_stop = Arc::new(AtomicBool::new(false));
     let preview = if let Some(path) = option("--preview-fixture") {

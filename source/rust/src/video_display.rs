@@ -30,6 +30,7 @@ impl Display {
         let worker = std::thread::spawn(move || {
             let mut scaler: Option<ff::software::scaling::Context> = None;
             let mut last_smooth = None;
+            let mut last_color = None;
             let mut displayed = 0u64;
             loop {
                 let (mut decoded, epoch) = {
@@ -67,6 +68,7 @@ impl Display {
                         (m.display_size, m.smooth_scaling, m.unfiltered_scaling)
                     };
                     let (out_width, out_height) = presentation_size(width, height, bounds);
+                    let color = color_details(&decoded);
                     if scaler.as_ref().is_none_or(|s| {
                         s.input().width != width
                             || s.input().height != height
@@ -74,6 +76,7 @@ impl Display {
                             || s.output().width != out_width
                             || s.output().height != out_height
                             || last_smooth != Some((smooth, unfiltered))
+                            || last_color != Some(color)
                     }) {
                         scaler = Some(ff::software::scaling::Context::get(
                             decoded.format(),
@@ -95,7 +98,24 @@ impl Display {
                                 ff::software::scaling::Flags::LANCZOS
                             },
                         )?);
+                        // swscale assumes BT.601 limited range for NV12/YUV420P unless
+                        // told otherwise. iOS streams are BT.709 and may be full range;
+                        // the wrong range stretched levels and blew out highlights.
+                        unsafe {
+                            let (space, full) = color;
+                            ff::ffi::sws_setColorspaceDetails(
+                                scaler.as_mut().unwrap().as_mut_ptr(),
+                                ff::ffi::sws_getCoefficients(space),
+                                i32::from(full),
+                                ff::ffi::sws_getCoefficients(ff::ffi::SWS_CS_DEFAULT as i32),
+                                1,
+                                0,
+                                1 << 16,
+                                1 << 16,
+                            );
+                        }
                         last_smooth = Some((smooth, unfiltered));
+                        last_color = Some(color);
                         log::info!(
                             "display video format {width}x{height} -> {out_width}x{out_height} scaling={}",
                             if unfiltered {
@@ -187,6 +207,29 @@ impl Display {
             let _ = worker.join();
         }
     }
+}
+
+/// The swscale coefficient set and full-range flag the frame declares.
+fn color_details(frame: &ff::frame::Video) -> (i32, bool) {
+    use ff::ffi::{AVColorRange, AVColorSpace};
+    let (space, range, height) = unsafe {
+        let raw = &*frame.as_ptr();
+        (raw.colorspace, raw.color_range, raw.height)
+    };
+    let full = range == AVColorRange::AVCOL_RANGE_JPEG
+        || matches!(
+            frame.format(),
+            ff::format::Pixel::YUVJ420P | ff::format::Pixel::YUVJ422P | ff::format::Pixel::YUVJ444P
+        );
+    let coefficients = match space {
+        AVColorSpace::AVCOL_SPC_BT709 => ff::ffi::SWS_CS_ITU709,
+        AVColorSpace::AVCOL_SPC_BT2020_NCL | AVColorSpace::AVCOL_SPC_BT2020_CL => {
+            ff::ffi::SWS_CS_BT2020
+        }
+        AVColorSpace::AVCOL_SPC_UNSPECIFIED if height >= 720 => ff::ffi::SWS_CS_ITU709,
+        _ => ff::ffi::SWS_CS_ITU601,
+    };
+    (coefficients as i32, full)
 }
 
 fn presentation_size(width: u32, height: u32, bounds: (u32, u32)) -> (u32, u32) {
