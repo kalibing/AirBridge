@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-pub const LANGUAGES: [(&str, &str); 10] = [
+pub const LANGUAGES: [(&str, &str); 11] = [
     ("en", "English"),
     ("ru", "Русский"),
     ("de", "Deutsch"),
@@ -18,6 +18,7 @@ pub const LANGUAGES: [(&str, &str); 10] = [
     ("pl", "Polski"),
     ("uk", "Українська"),
     ("tr", "Türkçe"),
+    ("zh", "简体中文"),
 ];
 static LANGUAGE: AtomicUsize = AtomicUsize::new(0);
 fn catalog() -> &'static HashMap<&'static str, Vec<&'static str>> {
@@ -89,13 +90,14 @@ mod tests {
     fn locale_selection_respects_saved_language_and_falls_back_to_english() {
         assert_eq!(choose(None, "ru-RU"), 1);
         assert_eq!(choose(None, "pt-BR"), 5);
-        assert_eq!(choose(None, "zh-CN"), 0);
+        assert_eq!(choose(None, "zh-CN"), 10);
+        assert_eq!(choose(None, "zh-Hans-CN"), 10);
         assert_eq!(choose(None, "xx"), 0);
         assert_eq!(choose(Some("de"), "ru-RU"), 2);
         assert_eq!(choose(Some("unknown"), "ru-RU"), 0);
     }
     #[test]
-    fn every_message_has_all_ten_translations() {
+    fn every_message_has_all_translations() {
         for (key, values) in catalog() {
             assert_eq!(values.len(), LANGUAGES.len(), "{key}");
             assert!(values.iter().all(|s| !s.trim().is_empty()), "{key}");
