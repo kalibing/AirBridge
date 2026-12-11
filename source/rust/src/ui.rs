@@ -68,8 +68,9 @@ type DisplaySignature = (u64, u64, u32, bool, bool, String);
 static LAST_PAINT: Mutex<Option<(DisplaySignature, std::time::Instant)>> = Mutex::new(None);
 type RotatedPicture = (u64, u64, u32, Arc<crate::media::Picture>);
 static ROTATED: Mutex<Option<RotatedPicture>> = Mutex::new(None);
-/// Last statistics sample: (time, displayed frames, video bytes, fps, Mbps).
-type StatsSample = (std::time::Instant, u64, u64, f32, f32);
+/// Last statistics sample: (time, displayed, received frames, video bytes,
+/// displayed fps, received fps, Mbps).
+type StatsSample = (std::time::Instant, u64, u64, u64, f32, f32, f32);
 static STATS_SAMPLE: Mutex<Option<StatsSample>> = Mutex::new(None);
 
 unsafe fn add_menu(menu: HMENU, id: usize, name: &str) {
@@ -659,11 +660,12 @@ fn paint(hwnd: HWND, provided: Option<HDC>) {
 }
 /// FPS, bitrate, latency and stream size in the top-left corner of the video.
 fn draw_stats(dc: HDC, top: i32, model: &Arc<Mutex<Model>>) {
-    let (show, frames, bytes, latency, size, codec) = {
+    let (show, frames, decoded, bytes, latency, size, codec) = {
         let m = lock(model);
         (
             m.show_stats,
             m.frames,
+            m.decoded_frames,
             m.video_bytes,
             m.latency_ms,
             m.stream_size,
@@ -673,28 +675,33 @@ fn draw_stats(dc: HDC, top: i32, model: &Arc<Mutex<Model>>) {
     if !show {
         return;
     }
-    let (fps, mbps) = {
+    let (fps, received, mbps) = {
         let mut sample = lock(&STATS_SAMPLE);
         let now = std::time::Instant::now();
         match *sample {
-            Some((time, _, _, fps, mbps)) if now.duration_since(time).as_secs_f32() < 1.0 => {
-                (fps, mbps)
+            Some((time, _, _, _, fps, received, mbps))
+                if now.duration_since(time).as_secs_f32() < 1.0 =>
+            {
+                (fps, received, mbps)
             }
-            Some((time, f, b, _, _)) => {
+            Some((time, f, d, b, _, _, _)) => {
                 let seconds = now.duration_since(time).as_secs_f32();
                 let fps = frames.saturating_sub(f) as f32 / seconds;
+                let received = decoded.saturating_sub(d) as f32 / seconds;
                 let mbps = bytes.saturating_sub(b) as f32 * 8.0 / seconds / 1_000_000.0;
-                *sample = Some((now, frames, bytes, fps, mbps));
-                (fps, mbps)
+                *sample = Some((now, frames, decoded, bytes, fps, received, mbps));
+                (fps, received, mbps)
             }
             None => {
-                *sample = Some((now, frames, bytes, 0.0, 0.0));
-                (0.0, 0.0)
+                *sample = Some((now, frames, decoded, bytes, 0.0, 0.0, 0.0));
+                (0.0, 0.0, 0.0)
             }
         }
     };
+    // Received is what the device sent and was decoded; displayed can be lower
+    // when conversion falls behind and stale frames are skipped.
     let lines = [
-        format!("FPS  {fps:.0}"),
+        format!("FPS  {fps:.0} / {received:.0} {}", tr("stats_received")),
         format!("{}  {mbps:.1} Mbps", tr("stats_bitrate")),
         format!("{}  {latency:.0} ms", tr("stats_latency")),
         format!("{}  {}×{} {codec}", tr("stats_resolution"), size.0, size.1),

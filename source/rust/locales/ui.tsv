@@ -52,3 +52,4 @@ show_stats	Show statistics	Показывать статистику	Statistik a
 stats_bitrate	Bitrate	Битрейт	Bitrate	Débit	Tasa de bits	Taxa de bits	Bitrate	Przepływność	Бітрейт	Bit hızı	码率
 stats_latency	Latency	Задержка	Latenz	Latence	Latencia	Latência	Latenza	Opóźnienie	Затримка	Gecikme	延迟
 stats_resolution	Resolution	Разрешение	Auflösung	Résolution	Resolución	Resolução	Risoluzione	Rozdzielczość	Роздільність	Çözünürlük	分辨率
+stats_received	received	принято	empfangen	reçues	recibidos	recebidos	ricevuti	odebrane	отримано	alınan	接收

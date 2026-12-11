@@ -84,10 +84,13 @@ impl Settings {
         self.flag("mirror_auto_resolution", true)
     }
     pub fn resolution(&self) -> (u32, u32) {
-        // A generous square works for both orientations without claiming to know
-        // the sender's native screen. AirPlay chooses the actual stream size.
+        // A square works for both orientations; AirPlay fits the sender's aspect
+        // ratio inside it. Sizing it to this PC's screen instead of a fixed 4096
+        // keeps the stream from exceeding what can actually be shown (a 2732x2048
+        // iPad was asked for up to 4096 pixels, wasting decode and scaling time).
         if self.auto_resolution() {
-            (4096, 4096)
+            let side = auto_side();
+            (side, side)
         } else {
             self.manual_resolution()
         }
@@ -100,6 +103,20 @@ impl Settings {
             .collect::<String>();
         atomic_write(&self.path, text.as_bytes())
     }
+}
+/// The larger dimension of the primary display in physical pixels, 1280–4096.
+fn auto_side() -> u32 {
+    if cfg!(test) {
+        return 4096;
+    }
+    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
+    mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    let ok = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) };
+    if ok == 0 {
+        return 4096;
+    }
+    mode.dmPelsWidth.max(mode.dmPelsHeight).clamp(1280, 4096)
 }
 pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
