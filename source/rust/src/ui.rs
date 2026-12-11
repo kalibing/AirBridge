@@ -1599,7 +1599,10 @@ fn update_resolution_controls(hwnd: HWND) {
                 if automatic { SW_HIDE } else { SW_SHOW },
             );
         }
-        InvalidateRect(hwnd, ptr::null(), 0);
+        // Only the resolution row changes ("Automatic" text vs. the W × H fields);
+        // repainting the whole panel here made every toggle flash the settings page.
+        let row = style::area(270, 386, 250, 46);
+        InvalidateRect(hwnd, &row, 0);
     }
 }
 fn open_logs() {
