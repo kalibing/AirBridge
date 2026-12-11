@@ -18,6 +18,15 @@ impl RouteHandlers {
     /// asks for a DNS-SD TXT record, a full `GET /info`, and a Bluetooth LE
     /// discovery request without a `CSeq`.
     pub(crate) fn info(&self, request: &RouteRequest<'_>) -> RouteReply {
+        // Diagnostic: shows whether a client identifies itself (model, device)
+        // before it reads the display size, which decides whether a receiver
+        // could size the advertised display per device within one connection.
+        log::info!(
+            "info request {} headers={:?} body_bytes={}",
+            request.head.target,
+            request.head.headers,
+            request.body.len()
+        );
         let mut dictionary = plist::Dictionary::new();
         let has_cseq = request.head.header("cseq").is_some();
         let content_type = request.head.header("content-type");
