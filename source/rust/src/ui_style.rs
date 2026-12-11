@@ -6,7 +6,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::{Gdi::*, GdiPlus::*},
+    Graphics::{Dwm::DwmFlush, Gdi::*, GdiPlus::*},
     UI::{
         Controls::*,
         Input::KeyboardAndMouse::{GetFocus, SetFocus},
@@ -678,7 +678,10 @@ struct SwitchState {
     started: std::time::Instant,
     pressed: bool,
     keyboard_focus: bool,
+    animating: bool,
 }
+/// Private per-switch message that advances the thumb animation by one frame.
+const SWITCH_FRAME: u32 = WM_APP + 40;
 impl SwitchState {
     fn update(&mut self) -> bool {
         let t = (self.started.elapsed().as_secs_f32() / SWITCH_DURATION).min(1.0);
@@ -698,6 +701,7 @@ pub unsafe extern "system" fn switch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 started: std::time::Instant::now(),
                 pressed: false,
                 keyboard_focus: false,
+                animating: false,
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
             return 0;
@@ -747,10 +751,16 @@ pub unsafe extern "system" fn switch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                     (*state).from = (*state).position;
                     (*state).checked = !(*state).checked;
                     (*state).started = std::time::Instant::now();
-                    // USER_TIMER_MINIMUM fires on every scheduler tick (~64 fps);
-                    // 16 ms rounds up to two ticks and halved the animation rate.
-                    SetTimer(hwnd, 1, USER_TIMER_MINIMUM, None);
+                    // Animate with posted messages paced by DwmFlush rather than
+                    // WM_TIMER: timer messages have the lowest priority and are only
+                    // generated when the queue is otherwise empty, so while video
+                    // frames kept the UI thread busy the thumb moved in uneven jumps.
+                    // Timer ticks also follow the ~15.6 ms scheduler, not vsync.
                     InvalidateRect(hwnd, ptr::null(), 0);
+                    if !(*state).animating {
+                        (*state).animating = true;
+                        PostMessageW(hwnd, SWITCH_FRAME, 0, 0);
+                    }
                     SendMessageW(
                         GetParent(hwnd),
                         WM_COMMAND,
@@ -760,11 +770,24 @@ pub unsafe extern "system" fn switch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 }
                 0
             }
-            WM_TIMER => {
-                if !(*state).update() {
-                    KillTimer(hwnd, 1);
-                }
+            SWITCH_FRAME => {
+                let more = (*state).update();
                 InvalidateRect(hwnd, ptr::null(), 0);
+                UpdateWindow(hwnd);
+                if !more {
+                    (*state).animating = false;
+                } else if DwmFlush() >= 0 {
+                    // Wait for this frame to be composed, then draw the next.
+                    PostMessageW(hwnd, SWITCH_FRAME, 0, 0);
+                } else {
+                    // Without composition there is no vsync to wait for.
+                    SetTimer(hwnd, 1, USER_TIMER_MINIMUM, None);
+                }
+                0
+            }
+            WM_TIMER => {
+                KillTimer(hwnd, 1);
+                PostMessageW(hwnd, SWITCH_FRAME, 0, 0);
                 0
             }
             WM_KEYUP if wp == 32 => {
