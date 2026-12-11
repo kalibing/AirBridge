@@ -47,6 +47,62 @@ static RECEIVER_WINDOW: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
     std::sync::atomic::AtomicPtr::new(ptr::null_mut());
 
 const VIDEO_FRAME: u32 = WM_APP + 5;
+/// Re-evaluate whether the GPU video window should be visible.
+const VIDEO_STATE: u32 = WM_APP + 6;
+static VIDEO_WINDOW: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(ptr::null_mut());
+/// The child window the GPU presents video into, once the receiver exists.
+pub fn video_window() -> Option<*mut std::ffi::c_void> {
+    let hwnd = VIDEO_WINDOW.load(std::sync::atomic::Ordering::Acquire);
+    (!hwnd.is_null()).then_some(hwnd)
+}
+/// Called from the display worker when the GPU starts or stops presenting.
+/// Only posts: the worker must never wait on the UI thread.
+pub fn show_video_window(_visible: bool) {
+    let hwnd = RECEIVER_WINDOW.load(std::sync::atomic::Ordering::Acquire);
+    let video = VIDEO_WINDOW.load(std::sync::atomic::Ordering::Acquire);
+    let shown = !video.is_null() && unsafe { IsWindowVisible(video) } != 0;
+    if !hwnd.is_null() && shown != _visible {
+        unsafe {
+            PostMessageW(hwnd, VIDEO_STATE, 0, 0);
+        }
+    }
+}
+/// Show the video window exactly while the model says the GPU presents.
+fn sync_video_window(hwnd: HWND) {
+    let video = VIDEO_WINDOW.load(std::sync::atomic::Ordering::Acquire);
+    if video.is_null() {
+        return;
+    }
+    let wanted = RECEIVER.get().is_some_and(|m| lock(m).gpu_video);
+    unsafe {
+        if (IsWindowVisible(video) != 0) != wanted {
+            ShowWindow(video, if wanted { SW_SHOWNA } else { SW_HIDE });
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
+    }
+}
+unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        // Clicks and double-clicks belong to the receiver window underneath.
+        WM_NCHITTEST => HTTRANSPARENT as isize,
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            unsafe {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                BeginPaint(hwnd, &mut ps);
+                EndPaint(hwnd, &ps);
+            }
+            crate::video_display::request_redraw();
+            0
+        }
+        WM_SIZE => {
+            crate::video_display::request_redraw();
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
 static FRAME_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 // Present on frame arrival. WM_PAINT is only generated once the queue is otherwise
 // empty, so a steady stream of input and timer messages could hold pictures back
@@ -261,6 +317,29 @@ pub fn receiver(model: Arc<Mutex<Model>>, settings: Settings) -> io::Result<i32>
         ] {
             control(hwnd, "BUTTON", label, BS_OWNERDRAW as u32, 0, 0, 80, 38, id);
         }
+        let class = wide("AirBridge.Rust.Video");
+        let instance = GetModuleHandleW(ptr::null());
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(video_proc),
+            hInstance: instance,
+            lpszClassName: class.as_ptr(),
+            ..std::mem::zeroed()
+        });
+        let video = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            ptr::null(),
+            WS_CHILD | WS_CLIPSIBLINGS,
+            0,
+            0,
+            1,
+            1,
+            hwnd,
+            ptr::null_mut(),
+            instance,
+            ptr::null(),
+        );
+        VIDEO_WINDOW.store(video, std::sync::atomic::Ordering::Release);
         let maximized = restore_window(hwnd, "main", true);
         layout_toolbar(hwnd);
         RECEIVER_WINDOW.store(hwnd, std::sync::atomic::Ordering::Release);
@@ -389,6 +468,7 @@ unsafe extern "system" fn receiver_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                         m.show_stats
                     });
                     *lock(&STATS_SAMPLE) = None;
+                    crate::video_display::request_redraw();
                     if let Some(config) = CONFIG.get() {
                         let mut settings = lock(config);
                         settings.set("show_stats", u8::from(show));
@@ -413,6 +493,7 @@ unsafe extern "system" fn receiver_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                         model.smooth_scaling = smooth;
                         model.unfiltered_scaling = unfiltered;
                     }
+                    crate::video_display::request_redraw();
                     if let Some(config) = CONFIG.get() {
                         let mut settings = lock(config);
                         settings.set("mirror_smooth_scaling", u8::from(smooth));
@@ -475,6 +556,7 @@ unsafe extern "system" fn receiver_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     PostQuitMessage(1);
                 }
             } else {
+                let mut redraw = false;
                 if unsafe { IsIconic(hwnd) } == 0
                     && let Some(model) = RECEIVER.get()
                 {
@@ -492,8 +574,10 @@ unsafe extern "system" fn receiver_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     } else {
                         (size.1, size.0)
                     };
+                    // GPU frames are presented by the worker; repainting the window
+                    // for each of them would only redraw the toolbar.
                     let signature = (
-                        m.frames,
+                        if m.gpu_video { 0 } else { m.frames },
                         m.generation,
                         m.rotation,
                         m.picture.is_some(),
@@ -504,13 +588,26 @@ unsafe extern "system" fn receiver_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     if last.as_ref().is_none_or(|(old, time)| {
                         *old != signature || time.elapsed() >= std::time::Duration::from_secs(1)
                     }) {
+                        let changed = last.as_ref().is_none_or(|(old, _)| *old != signature);
                         *last = Some((signature, std::time::Instant::now()));
                         unsafe {
                             InvalidateRect(hwnd, ptr::null(), 0);
                         }
+                        // e.g. rotation changed while the picture is still.
+                        redraw = changed && m.gpu_video;
                     }
                 }
+                // After the model lock is released: the display worker takes its
+                // mailbox lock before the model lock.
+                if redraw {
+                    crate::video_display::request_redraw();
+                }
+                sync_video_window(hwnd);
             }
+            0
+        }
+        VIDEO_STATE => {
+            sync_video_window(hwnd);
             0
         }
         VIDEO_FRAME => {
@@ -573,7 +670,7 @@ fn paint(hwnd: HWND, provided: Option<HDC>) {
         let bottom = 0;
         if let Some(model) = RECEIVER.get() {
             // Copy only the Arc while locked; decoding and GDI never hold each other's locks.
-            let (picture, frames, audio, metadata, rotation) = {
+            let (picture, frames, audio, metadata, rotation, gpu_video) = {
                 let m = lock(model);
                 (
                     m.picture.clone().or_else(|| m.artwork.clone()),
@@ -581,9 +678,17 @@ fn paint(hwnd: HWND, provided: Option<HDC>) {
                     m.audio_frames,
                     m.metadata.clone(),
                     m.rotation,
+                    m.gpu_video,
                 )
             };
-            if let Some(p) = picture {
+            if gpu_video {
+                // The GPU video window covers this area.
+                style::fill(
+                    dc,
+                    style::area(0, top, width, height - top - bottom),
+                    style::rgb(12, 12, 14),
+                );
+            } else if let Some(p) = picture {
                 style::fill(
                     dc,
                     style::area(0, top, width, height - top - bottom),
@@ -688,7 +793,7 @@ fn paint(hwnd: HWND, provided: Option<HDC>) {
     }
 }
 /// FPS, bitrate, latency and stream size in the top-left corner of the video.
-fn draw_stats(dc: HDC, top: i32, model: &Arc<Mutex<Model>>) {
+pub(crate) fn draw_stats(dc: HDC, top: i32, model: &Arc<Mutex<Model>>) {
     let (show, frames, decoded, bytes, latency, size, codec) = {
         let m = lock(model);
         (
@@ -868,6 +973,20 @@ fn layout_toolbar(hwnd: HWND) {
         let mut r = std::mem::zeroed();
         GetClientRect(hwnd, &mut r);
         let full = lock(&FULL_RECT).is_some();
+        let video = VIDEO_WINDOW.load(std::sync::atomic::Ordering::Acquire);
+        if !video.is_null() {
+            let top = chrome_height();
+            // Below the toolbar buttons so they keep receiving clicks.
+            SetWindowPos(
+                video,
+                HWND_BOTTOM,
+                0,
+                top,
+                r.right.max(1),
+                (r.bottom - top).max(1),
+                SWP_NOACTIVATE,
+            );
+        }
         for (id, offset, width) in [
             (VIEW_MENU, 318, 100),
             (SETTINGS, 208, 144),

@@ -48,6 +48,9 @@ pub struct Model {
     pub stream_size: (u32, u32),
     pub codec: &'static str,
     pub show_stats: bool,
+    /// The current picture is presented by the GPU in the video child window
+    /// rather than painted from `picture` by the UI thread.
+    pub gpu_video: bool,
 }
 /// Microseconds on a process-local monotonic clock. Stamped into packet PTS on
 /// arrival so the display worker can measure the receive-to-present latency.
@@ -100,6 +103,15 @@ impl Renderer for Playback {
             count: 2,
         });
         if self.hardware {
+            // Decode on the device that also presents, so pictures stay on the GPU.
+            let shared = crate::gpu_video::shared().map(|gpu| gpu.ffmpeg_device());
+            if let Some(device) = shared.filter(|d| !d.is_null()) {
+                unsafe {
+                    (*context.as_mut_ptr()).hw_device_ctx = device;
+                    (*context.as_mut_ptr()).get_format = Some(hardware_format);
+                }
+                log::info!("D3D11VA hardware decoding on the presentation device");
+            } else {
             unsafe {
                 let mut device = std::ptr::null_mut();
                 let result = ff::ffi::av_hwdevice_ctx_create(
@@ -117,6 +129,7 @@ impl Renderer for Playback {
                     log::warn!("D3D11VA unavailable; using software decoder");
                 }
             }
+            }
         }
         let decoder = context.decoder().video().map_err(fail)?;
         lock(&self.model).codec = if id == ff::codec::Id::HEVC { "HEVC" } else { "H.264" };
@@ -125,6 +138,7 @@ impl Renderer for Playback {
             let mut m = lock(&self.model);
             m.generation = generation;
             m.picture = None;
+            m.gpu_video = false;
             m.status = format!("Receiving {} video", cfg.codec.name());
         }
         log::info!(

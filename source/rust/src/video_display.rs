@@ -11,10 +11,21 @@ struct Pending {
     epoch: u64,
     decoded: u64,
     skipped: u64,
+    /// The video window changed size; present the last picture again.
+    redraw: bool,
 }
 struct Mailbox {
     state: Mutex<Pending>,
     ready: Condvar,
+}
+/// The mailbox of the newest display, for redraw requests from the UI thread.
+static CURRENT: Mutex<std::sync::Weak<Mailbox>> = Mutex::new(std::sync::Weak::new());
+/// Ask the active display worker to present its last GPU picture again.
+pub fn request_redraw() {
+    if let Some(mailbox) = lock(&CURRENT).upgrade() {
+        lock(&mailbox.state).redraw = true;
+        mailbox.ready.notify_one();
+    }
 }
 pub struct Display {
     mailbox: Arc<Mailbox>,
@@ -26,8 +37,14 @@ impl Display {
             state: Mutex::new(Pending::default()),
             ready: Condvar::new(),
         });
+        *lock(&CURRENT) = Arc::downgrade(&mailbox);
         let input = mailbox.clone();
         let worker = std::thread::spawn(move || {
+            // Created on the first GPU frame; `gpu_failed` keeps the CPU path for
+            // the rest of the session after any GPU error.
+            let mut presenter: Option<crate::gpu_video::Presenter> = None;
+            let mut gpu_failed = false;
+            let _hide = HideVideoWindow(model.clone(), generation);
             let mut scaler: Option<ff::software::scaling::Context> = None;
             let mut last_smooth = None;
             let mut last_color = None;
@@ -35,15 +52,46 @@ impl Display {
             loop {
                 let (mut decoded, epoch) = {
                     let mut slot = lock(&input.state);
-                    while slot.frame.is_none() && !slot.closed {
+                    while slot.frame.is_none() && !slot.closed && !slot.redraw {
                         slot = input.ready.wait(slot).unwrap_or_else(|p| p.into_inner());
                     }
                     if slot.closed {
                         return;
                     }
-                    (slot.frame.take().unwrap(), slot.epoch)
+                    let redraw = std::mem::take(&mut slot.redraw);
+                    match slot.frame.take() {
+                        Some(frame) => (frame, slot.epoch),
+                        None => {
+                            drop(slot);
+                            if redraw && let Some(p) = presenter.as_mut() {
+                                if let Err(error) = p.redraw() {
+                                    log::warn!("GPU redraw failed: {error}");
+                                }
+                            }
+                            continue;
+                        }
+                    }
                 };
                 let arrived = decoded.pts();
+                if !gpu_failed
+                    && let Some(gpu) = crate::gpu_video::shared()
+                    && gpu.owns(&decoded)
+                {
+                    match present_on_gpu(gpu, &mut presenter, &decoded, &model) {
+                        Ok(()) => {
+                            if record_display(&input, epoch, &model, generation, arrived, &mut displayed, None) {
+                                return;
+                            }
+                            continue;
+                        }
+                        Err(error) => {
+                            log::warn!("GPU presentation failed, using CPU conversion: {error}");
+                            gpu_failed = true;
+                            presenter = None;
+                            hide_video_window(&model, generation);
+                        }
+                    }
+                }
                 let result = (|| -> Result<Picture, ff::Error> {
                     if decoded.format() == ff::format::Pixel::D3D11 {
                         let mut downloaded = ff::frame::Video::empty();
@@ -159,34 +207,8 @@ impl Display {
                 })();
                 match result {
                     Ok(picture) => {
-                        let slot = lock(&input.state);
-                        if slot.closed || slot.epoch != epoch {
-                            continue;
-                        }
-                        let mut m = lock(&model);
-                        if m.generation != generation {
+                        if record_display(&input, epoch, &model, generation, arrived, &mut displayed, Some(picture)) {
                             return;
-                        }
-                        displayed += 1;
-                        m.frames += 1;
-                        if let Some(arrived) = arrived {
-                            let ms = (crate::media::clock_us() - arrived) as f32 / 1000.0;
-                            if (0.0..10_000.0).contains(&ms) {
-                                m.latency_ms = if m.latency_ms == 0.0 {
-                                    ms
-                                } else {
-                                    m.latency_ms * 0.9 + ms * 0.1
-                                };
-                            }
-                        }
-                        m.picture = Some(Arc::new(picture));
-                        crate::ui::notify_video_frame();
-                        if displayed == 1 || displayed.is_multiple_of(120) {
-                            log::info!(
-                                "video progress generation={generation} decoded={} displayed={displayed} skipped_display={}",
-                                slot.decoded,
-                                slot.skipped
-                            );
                         }
                     }
                     Err(e) => log::warn!("display conversion failed: {e}"),
@@ -224,6 +246,116 @@ impl Display {
         if let Some(worker) = lock(&self.worker).take() {
             let _ = worker.join();
         }
+    }
+}
+
+/// Account for a displayed picture. `picture` is the CPU image to paint, or
+/// `None` when the GPU already presented it. Returns true when the session ended.
+fn record_display(
+    input: &Mailbox,
+    epoch: u64,
+    model: &Arc<Mutex<Model>>,
+    generation: u64,
+    arrived: Option<i64>,
+    displayed: &mut u64,
+    picture: Option<Picture>,
+) -> bool {
+    let slot = lock(&input.state);
+    if slot.closed || slot.epoch != epoch {
+        return false;
+    }
+    let mut m = lock(model);
+    if m.generation != generation {
+        return true;
+    }
+    *displayed += 1;
+    m.frames += 1;
+    if let Some(arrived) = arrived {
+        let ms = (crate::media::clock_us() - arrived) as f32 / 1000.0;
+        if (0.0..10_000.0).contains(&ms) {
+            m.latency_ms = if m.latency_ms == 0.0 {
+                ms
+            } else {
+                m.latency_ms * 0.9 + ms * 0.1
+            };
+        }
+    }
+    let gpu = picture.is_none();
+    match picture {
+        Some(picture) => {
+            m.picture = Some(Arc::new(picture));
+            m.gpu_video = false;
+        }
+        None => m.gpu_video = true,
+    }
+    drop(m);
+    if gpu {
+        // The UI thread only needs to repaint when the GPU path starts, to show
+        // the video window and stop painting the CPU picture underneath.
+        crate::ui::show_video_window(true);
+    } else {
+        crate::ui::notify_video_frame();
+    }
+    if *displayed == 1 || displayed.is_multiple_of(120) {
+        log::info!(
+            "video progress generation={generation} decoded={} displayed={displayed} skipped_display={} gpu={gpu}",
+            slot.decoded,
+            slot.skipped
+        );
+    }
+    false
+}
+
+/// Present a D3D11 frame through the GPU, downloading it only while recording.
+fn present_on_gpu(
+    gpu: &'static crate::gpu_video::Gpu,
+    presenter: &mut Option<crate::gpu_video::Presenter>,
+    decoded: &ff::frame::Video,
+    model: &Arc<Mutex<Model>>,
+) -> Result<(), String> {
+    if presenter.is_none() {
+        let hwnd = crate::ui::video_window().ok_or("video window missing")?;
+        *presenter = Some(crate::gpu_video::Presenter::new(gpu, hwnd, model.clone())?);
+    }
+    let recorder = lock(model).recorder.clone();
+    if let Some(recorder) = recorder.filter(|r| r.active()) {
+        let mut downloaded = ff::frame::Video::empty();
+        let result = unsafe {
+            ff::ffi::av_hwframe_transfer_data(downloaded.as_mut_ptr(), decoded.as_ptr(), 0)
+        };
+        if result >= 0 {
+            unsafe {
+                ff::ffi::av_frame_copy_props(downloaded.as_mut_ptr(), decoded.as_ptr());
+            }
+            recorder.video(&downloaded);
+        }
+    }
+    let options = {
+        let m = lock(model);
+        crate::gpu_video::Options {
+            color: color_details(decoded),
+            rotation: m.rotation,
+            smooth: m.smooth_scaling,
+            unfiltered: m.unfiltered_scaling,
+            stats: m.show_stats,
+        }
+    };
+    presenter.as_mut().unwrap().render(decoded, options)
+}
+
+/// Hide the GPU video window when this display's session no longer shows video.
+fn hide_video_window(model: &Arc<Mutex<Model>>, generation: u64) {
+    let mut m = lock(model);
+    if m.generation == generation && m.gpu_video {
+        m.gpu_video = false;
+        drop(m);
+        crate::ui::show_video_window(false);
+    }
+}
+struct HideVideoWindow(Arc<Mutex<Model>>, u64);
+impl Drop for HideVideoWindow {
+    fn drop(&mut self) {
+        hide_video_window(&self.0, self.1);
     }
 }
 

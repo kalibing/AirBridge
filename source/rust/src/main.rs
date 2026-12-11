@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod i18n;
+mod gpu_video;
 mod icon;
 mod logging;
 mod media;
