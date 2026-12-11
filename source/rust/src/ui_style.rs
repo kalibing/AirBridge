@@ -135,8 +135,8 @@ pub fn fonts() {
         for data in [
             include_bytes!("../../../assets/fonts/Inter-Regular.ttf").as_slice(),
             include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf").as_slice(),
-            include_bytes!("../../../assets/fonts/AirBridgeHanSans-Regular.otf").as_slice(),
-            include_bytes!("../../../assets/fonts/AirBridgeHanSans-Bold.otf").as_slice(),
+            include_bytes!("../../../assets/fonts/AirBridgeHanSans-Regular.ttf").as_slice(),
+            include_bytes!("../../../assets/fonts/AirBridgeHanSans-Bold.ttf").as_slice(),
         ] {
             let mut count = 0;
             AddFontMemResourceEx(
