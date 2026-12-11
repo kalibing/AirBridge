@@ -1,6 +1,6 @@
 """Build the embedded Simplified Chinese UI font from Source Han Sans SC.
 
-Usage: py -3 scripts/subset-cjk-font.py SourceHanSansCN-Regular.otf SourceHanSansCN-Bold.otf
+Usage: py -3 scripts/subset-cjk-font.py SourceHanSansCN-Regular.otf
 
 Source Han Sans (SIL OFL 1.1) reserves the name "Source", so the subset is
 renamed "AirBridge Han Sans". The subset keeps ASCII, CJK punctuation, all
@@ -110,4 +110,3 @@ def build(source: str, bold: bool) -> None:
 
 if __name__ == "__main__":
     build(sys.argv[1], False)
-    build(sys.argv[2], True)

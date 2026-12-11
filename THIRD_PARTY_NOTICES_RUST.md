@@ -47,7 +47,7 @@ under the SIL Open Font License 1.1. Font files and the required copyright/licen
 notice are in `assets/fonts/`. Source: https://github.com/rsms/inter/releases/tag/v4.1
 The font is registered privately in the receiver process; no system installation is made.
 
-The Simplified Chinese interface embeds **AirBridge Han Sans Regular and Bold**, a
+The Simplified Chinese interface embeds **AirBridge Han Sans Regular**, a
 subset of **Source Han Sans SC** (Adobe) under the SIL Open Font License 1.1, renamed
 because "Source" is a Reserved Font Name. The license is `assets/fonts/LICENSE-SourceHanSans.txt`;
 the subset is reproducible with `scripts/subset-cjk-font.py`.

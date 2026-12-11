@@ -136,7 +136,6 @@ pub fn fonts() {
             include_bytes!("../../../assets/fonts/Inter-Regular.ttf").as_slice(),
             include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf").as_slice(),
             include_bytes!("../../../assets/fonts/AirBridgeHanSans-Regular.ttf").as_slice(),
-            include_bytes!("../../../assets/fonts/AirBridgeHanSans-Bold.ttf").as_slice(),
         ] {
             let mut count = 0;
             AddFontMemResourceEx(
@@ -155,6 +154,8 @@ pub fn font(size: i32, bold: bool) -> HFONT {
         std::sync::Mutex<std::collections::HashMap<(i32, bool, &'static str), usize>>,
     > = OnceLock::new();
     let face = face();
+    // The Chinese face is used at regular weight only: its bold reads too heavy.
+    let bold = bold && face == "Inter";
     let cache = CACHE.get_or_init(Default::default);
     let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
     *cache
